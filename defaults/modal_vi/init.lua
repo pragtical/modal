@@ -7,10 +7,18 @@ local changes = require "plugins.modal.defaults.modal_vi.changes"
 local register = require "plugins.modal.defaults.modal_vi.register"
 local visual = require "plugins.modal.defaults.modal_vi.visual"
 local shapes = require "plugins.modal.defaults.modal_vi.shapes"
+local transform = require "plugins.modal.defaults.modal_vi.transform"
+local bind_insert = require "plugins.modal.defaults.modal_vi.insert"
+local replace = require "plugins.modal.defaults.modal_vi.replace"
+local number = require "plugins.modal.defaults.modal_vi.numbers"
+local scrolling = require "plugins.modal.defaults.modal_vi.scroll"
 local operators = require "plugins.modal.defaults.modal_vi.operators"
+local tabs = require "plugins.modal.defaults.modal_vi.tabs"
+local ex = require "plugins.modal.defaults.modal_vi.ex"
 local motion = require "plugins.modal.motion"
 local translate = require "core.doc.translate"
 local core = require "core"
+local navigation = require "plugins.modal.defaults.modal_vi.navigation"
 local config = require "core.config"
 
 local mode = { NOR = "NOR", INS = "INS", VIS = "VIS" }
@@ -55,10 +63,13 @@ local go_page_top = window_motion("top")
 local go_page_middle = window_motion("middle")
 local go_page_bottom = window_motion("bottom")
 modal.mode_labels = { NOR = "NORMAL", INS = "INSERT", VIS = "VISUAL",
+  REP = "REPLACE",
   [shapes.line] = "VISUAL LINE", [shapes.block] = "VISUAL BLOCK" }
 config.plugins.modal.on_key_callbacks.NOR = modal.on_key_command_only
 config.plugins.modal.on_key_callbacks.VIS = modal.on_key_command_only
 config.plugins.modal.on_key_callbacks.INS = modal.on_key_passthrough
+config.plugins.modal.on_key_callbacks.REP = modal.on_key_passthrough
+config.plugins.modal.carets.REP = modal.caret_style.BAR
 
 
 config.plugins.modal.carets.NOR = modal.caret_style.BAR
@@ -72,32 +83,25 @@ end
 
 config.plugins.modal.base_mode = mode.NOR
 config.plugins.modal.modes = {
-  mode.NOR, mode.INS, mode.VIS, shapes.line, shapes.block
+  mode.NOR, mode.INS, mode.VIS, shapes.line, shapes.block, "REP"
 }
 ---Base Vi keymaps. Operator motions and visual variants are added below.
 config.plugins.modal.keymaps = {
   NOR = {
     ["escape"] = modal.clean,
     -- movement
-    ["pageup"] = "doc:move-to-previous-page",
-    ["pagedown"] = "doc:move-to-next-page",
     ["g j"] = "doc:move-to-next-line",
     ["g k"] = "doc:move-to-previous-line",
     ["S+h"] = go_page_top,
     ["S+m"] = go_page_middle,
     ["S+l"] = go_page_bottom,
-    -- ["g e"] = "doc:move-to-previous-word-end", -- to implement
-    -- ["g S+e"] = "doc:move-to-previous-WORD-end", -- to implement
     ["0"] = "doc:move-to-start-of-line",
-    ["S+5"] = "bracket-match:move-to-matching",
     ["g S+-"] = mu.move_to_last_non_ws,
     ["space g"] = "doc:go-to-line",
-    ["S+]"] = "doc:move-to-next-block-end",
-    ["S+["] = "doc:move-to-previous-block-start",
 
     -- base command
-    ["S+;"] = "core:find-command",
-    ["return"] = { "command:submit", "dialog:select" },
+    ["S+7"] = ex.again,
+    ["g S+7"] = ex.all,
     ["."] = changes.repeat_last,
 
     -- mode change
@@ -114,31 +118,20 @@ config.plugins.modal.keymaps = {
       "doc:move-to-end-of-line", mu.go_to_selection_start,
       modal.go_to_mode(mode.INS)
     },
-    ["o"] = {
-      "doc:newline-below", mu.go_to_selection_start, modal.go_to_mode(mode.INS)
-    },
-    ["S+o"] = {
-      "doc:newline-above", mu.go_to_selection_start, modal.go_to_mode(mode.INS)
-    },
     ["e a"] = { "doc:move-to-next-word-end", modal.go_to_mode(mode.INS) },
 
     -- actions
     ["r $"] = modal.with_count(visual.replace),
-    ["S+r"] = "doc:paste",
-    ["S+j"] = "doc:join-lines",
-    ["u"] = "doc:undo",
-    ["S+u"] = "doc:redo",
+    ["S+r"] = modal.with_count(replace.start),
+    ["u"] = changes.undo,
+    ["C+r"] = changes.redo,
+    ["backspace"] = "h",
     ["p"] = modal.with_count(function(count) register.put(false, count) end),
     ["S+p"] = modal.with_count(function(count) register.put(true, count) end),
     ["x"] = "d l",
 
-    ["S+."] = "doc:indent",
-    ["S+,"] = "doc:unindent",
     -- search
     ["space /"] = "project-search:find",
-    ["/"] = "find-replace:find",
-    ["n"] = "find-replace:repeat-find",
-    ["S+n"] = "find-replace:previous-find",
 
     -- file project ops
     ["space f"] = "core:open-file",
@@ -174,21 +167,19 @@ config.plugins.modal.keymaps = {
   },
   VIS = {
     -- movement
-    ["pageup"] = "doc:select-to-previous-page",
-    ["pagedown"] = "doc:select-to-next-page",
     ["g j"] = "doc:select-to-next-line",
     ["g k"] = "doc:select-to-previous-line",
     ["S+h"] = go_page_top,
     ["S+m"] = go_page_middle,
     ["S+l"] = go_page_bottom,
-    -- ["g e"] = "doc:move-to-previous-word-end", -- to implement
-    -- ["g S+e"] = "doc:move-to-previous-WORD-end", -- to implement
     ["0"] = "doc:select-to-start-of-line",
-    ["S+5"] = "bracket-match:select-to-matching",
     ["g S+-"] = mu.select_to_last_non_ws,
-    ["S+]"] = "doc:select-to-next-block-end",
-    ["S+["] = "doc:select-to-previous-block-start",
 
+  },
+  REP = {
+    escape = replace.finish,
+    backspace = replace.backspace,
+    ["return"] = replace.newline,
   },
   INS = {
     ["escape"] = changes.finish
@@ -196,6 +187,7 @@ config.plugins.modal.keymaps = {
 }
 
 config.plugins.modal.helpers.NOR = {
+  ["S+'"] = { { "$", "Choose register" } },
   ["r"] = { { "$", "Replace with character" } },
   ["f"] = { { "$", "Find character forwards" } },
   ["S+f"] = { { "$", "Find character backwards" } },
@@ -203,6 +195,7 @@ config.plugins.modal.helpers.NOR = {
   ["S+t"] = { { "$", "Move to after character" } },
   ["space"] = {
     { "e", "Editor" }, { "w", "Windows" }, { "/", "Find in project" },
+    { "S+;", "Ex command" },
     { "S+/", "Keymap help" }, { "\\", "Toggle project tree" },
   },
 }
@@ -222,6 +215,7 @@ local function line_motion(key, extend)
     local adjust = extend and doc.select_to or doc.move_to
     adjust(doc, function(_, l, c)
       if key == "g g" or key == "S+g" then
+        navigation.push(doc, l, c)
         local last = key == "S+g" and view.modal.current_command.n_repeat == ""
         l = last and #doc.lines or math.min(count, #doc.lines)
         c = doc.lines[l]:find("%S") or 1
@@ -246,7 +240,13 @@ local function line_motion(key, extend)
     end)
     -- A failed horizontal motion leaves Vim's preferred column intact.
     local state = view.modal
-    if (key == "h" or key == "l") and state.vertical_goals then
+    if key == "S+4" then
+      state.vertical_goals = {}
+      for idx, l, c in doc:get_selections() do
+        state.vertical_goals[idx] = { line = l, col = c, cell = math.huge,
+          command = state.current_command }
+      end
+    elseif (key == "h" or key == "l") and state.vertical_goals then
       for idx, goal in pairs(state.vertical_goals) do
         local l, c = doc:get_selection_idx(idx)
         if l == goal.line and c == goal.col
@@ -302,7 +302,7 @@ end
 ---@param op string
 ---@return modal.counted_action
 local function operation(op)
-  local fn = function() shapes.operate(op) end
+  local fn = function(count) shapes.operate(op, count) end
   modal.fns[fn] = "Apply " .. op .. " to selection"
   return modal.with_count(fn)
 end
@@ -312,8 +312,9 @@ end
 shaped_keys.x, shaped_keys["S+p"] = shaped_keys.d, operation("P")
 shaped_keys.s, shaped_keys["S+y"] = shaped_keys.c, shaped_keys.y
 shaped_keys["S+c"], shaped_keys["S+d"] = operation("C"), operation("D")
-shaped_keys["S+."], shaped_keys["S+,"] = operation(">"), operation("<")
 shaped_keys["r $"] = operation("r")
+shaped_keys.delete, shaped_keys["S+x"] = shaped_keys.d, shaped_keys.d
+shaped_keys["S+s"], shaped_keys["S+r"] = shaped_keys.c, shaped_keys.c
 shaped_keys.o = function() shapes.swap(false) end
 shaped_keys["S+o"] = function() shapes.swap(true) end
 keymaps[shapes.line], keymaps[shapes.block] = shaped_keys, {}
@@ -344,12 +345,9 @@ local visual_actions = {
   o = swap_visual,
   backspace = keymaps.VIS.h,
   ["escape"] = escape,
-  ["return"] = { "command:submit", "dialog:select" },
   ["r $"] = modal.with_count(visual.replace),
-  ["S+r"] = "doc:paste",
-  ["S+j"] = "doc:join-lines",
-  ["u"] = "doc:undo",
-  ["S+u"] = "doc:redo",
+  ["s"] = visual.change,
+  ["delete"] = visual.delete,
   ["p"] = modal.with_count(function(n) visual.put(false, n) end),
   ["S+p"] = modal.with_count(function(n) visual.put(true, n) end),
   ["y"] = visual.yank,
@@ -357,14 +355,51 @@ local visual_actions = {
   ["d"] = visual.delete,
   ["x"] = visual.delete,
 }
+for key, op in pairs({
+  ["g S+/"] = "g?", ["g q"] = "gq", ["="] = "=",
+  ["g u"] = "gu", ["g S+u"] = "gU", ["g S+`"] = "g~",
+  u = "gu", ["S+u"] = "gU", ["S+`"] = "g~", ["S+."] = ">", ["S+,"] = "<",
+}) do
+  visual_actions[key] = visual.operator(op)
+  shaped_keys[key] = operation(op)
+  keymaps[shapes.block][key] = shaped_keys[key]
+end
+for key, op in pairs({
+  ["S+d"] = "d", ["S+x"] = "d", ["S+c"] = "c", ["S+s"] = "c",
+  ["S+r"] = "c", ["S+y"] = "y",
+}) do
+  visual_actions[key] = { keymaps.VIS["S+v"], operation(op) }
+end
 for key, action in pairs(visual_actions) do keymaps.VIS[key] = action end
+modal.fns[replace.start] = "Enter Replace mode"
+modal.fns[replace.backspace] = "Restore overwritten character"
+modal.fns[replace.finish] = "Leave Replace mode"
+modal.fns[replace.newline] = "Split line"
+modal.fns[register.select] = "Choose register"
+modal.fns[changes.redo] = "Redo"
+local join, raw_join = transform.join(false), transform.join(true)
+for _, id in ipairs({ "NOR", "VIS", shapes.line, shapes.block }) do
+  keymaps[id]["S+;"] = "core:find-command"
+  keymaps[id]["space S+;"] = ex.enter
+  keymaps[id]["S+j"], keymaps[id]["g S+j"] = join, raw_join
+  keymaps[id]["S+' $"] = modal.with_count(register.select)
+  keymaps[id]["C+a"], keymaps[id]["C+x"] = number(1), number(-1)
+  if id ~= "NOR" then
+    keymaps[id]["g C+a"] = number(1, true)
+    keymaps[id]["g C+x"] = number(-1, true)
+  end
+  mu.concat(scrolling, keymaps[id])
+  keymaps[id].pageup, keymaps[id].pagedown = scrolling["C+b"], scrolling["C+f"]
+end
 
+local macros = require "plugins.modal.defaults.modal_vi.macros"
+mu.concat(macros.bindings, keymaps.NOR)
+bind_insert(keymaps)
 for _, key in ipairs({ "i", "S+i", "a", "S+a", "e a", "o", "S+o" }) do
   local kind = (key == "o" or key == "S+o") and "open" or "insert"
   keymaps.NOR[key] = changes.track(keymaps.NOR[key], kind)
 end
-for _, key in
-  ipairs({ "p", "S+p", "r $", "S+r", "S+j", "S+.", "S+,", "C+c" }) do
+for _, key in ipairs({ "p", "S+p", "r $", "C+c" }) do
   keymaps.NOR[key] = changes.track(keymaps.NOR[key])
 end
 
@@ -375,4 +410,22 @@ bind_lsp(keymaps.VIS, config.plugins.modal.helpers.VIS, "space")
 local prefixes = operators.bind(keymaps, function(view, motion, count)
   return mu.visible_line(view, window_edges[motion], count)
 end)
+navigation.bind(keymaps, prefixes)
+tabs.bind(keymaps.NOR)
+local windows = require "plugins.modal.defaults.modal_vi.windows"
+local screen = require "plugins.modal.defaults.modal_vi.screen"
+local extra = require "plugins.modal.defaults.modal_vi.extra"
+prefixes.NOR["C+w"], prefixes.NOR.z = "Window", "Screen"
+windows(keymaps.NOR)
+screen(keymaps.NOR)
+extra(keymaps, prefixes.NOR)
+local input = require "plugins.modal.defaults.modal_vi.input"
+require "plugins.modal.defaults.modal_vi.mouse"
+input(keymaps)
+local shortcuts = {}
+for key, action in pairs(keymaps.INS) do
+  if key ~= "escape" then shortcuts[key] = action end
+end
+modal.vi_insert_defaults = { source = keymaps.INS, shortcuts = shortcuts }
+visual.bind(keymaps)
 modal.load_bindings(kb_model, prefixes, "vi")

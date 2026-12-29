@@ -40,6 +40,8 @@ local kb_modal = require "plugins.modal.bindings_models.modal"
 ---@field num integer Effective count, including any operator and motion counts.
 ---@field n_repeat string Empty for an implicit count.
 ---@field input? string Committed text for a wildcard binding.
+---@field modifier? string Argument from a preceding prefix command.
+---@field force? string Operator shape requested by a preset.
 ---@field seq? string Compiled sequence, omitted when replaying a change.
 
 ---A transient or persistent message in a document view.
@@ -60,6 +62,8 @@ local kb_modal = require "plugins.modal.bindings_models.modal"
 ---@field notifications modal.notification[]
 ---@field last_input? string Last committed character in command mode.
 ---@field active_help? modal.overlay
+---@field pending_modifier? modal.command Prefix for the next command.
+---@field after_command? fun(cmd: modal.command) Resume after one command.
 ---@field current_command? modal.command
 ---@field last_command? modal.command
 ---@field visual_shape? modal.shape
@@ -70,6 +74,7 @@ local kb_modal = require "plugins.modal.bindings_models.modal"
 ---@field select_cursor? boolean Select the character under a command cursor.
 ---@field vertical_goals? table<integer, modal.vertical_goal>
 ---@field saved_cursors? modal.saved_cursors
+---@field capture_input? fun(stroke?: string, text?: string): boolean?
 ---@field insert_text? fun(doc: core.doc, text: string)
 ---@field hx_insert? modal.hx_insertion
 ---@field append_cursor? boolean Retract an appended Helix range on Escape.
@@ -92,6 +97,7 @@ local kb_modal = require "plugins.modal.bindings_models.modal"
 ---@field helper_bindings table<string, modal.helpers>
 ---@field fns table<function, string> Display names for binding callbacks.
 ---@field mode_labels table<string, string> Display names by preset mode ID.
+---@field vi_insert_defaults? {source: modal.keymap, shortcuts: modal.keymap}
 ---@field active_preset? string ID of the loaded bundled preset.
 local modal = {}
 modal.selection = require "plugins.modal.selection"
@@ -113,6 +119,7 @@ core.modal = modal
 ---@class config.plugins.modal : modal.modes_config
 ---@field enabled boolean Enable modal input handling in document views.
 ---@field preset "vi"|"hx"|"example"|"custom" Preset restored at startup.
+---@field native_insert_shortcuts boolean Use editor shortcuts in Vi Insert.
 ---@field show_helpers boolean Show possible continuations of a key sequence.
 ---@field key_helper_delay number Seconds to wait before showing the overlay.
 ---@field notification { show: boolean, timeout: number, fading: number }
@@ -140,6 +147,7 @@ core.modal = modal
 config.plugins.modal = common.merge({
   enabled = true,
   preset = "vi",
+  native_insert_shortcuts = true,
   base_mode = nil,
   modes = {},
   on_key_callbacks = {},
@@ -160,6 +168,9 @@ modal.kb_model = kb_modal
 modal.bindings = {}
 ---Operator prefixes are retained when a preset reuses a compiled map.
 local operators_by_keymap = setmetatable({}, { __mode = "k" })
+---Optional arguments permitted between a preset's operators and motions.
+---@type table<modal.keymap, table<string, boolean>>
+modal.operator_modifiers = setmetatable({}, { __mode = "k" })
 modal.helper_bindings = {}
 local labels_by_keymap = setmetatable({}, { __mode = "k" })
 modal.ignore_text = true
@@ -447,6 +458,7 @@ local function clear_strokes(view)
   if view and view.modal then
     if view.modal.active_help then core.redraw = true end
     view.modal.last_input = nil
+    view.modal.pending_modifier = nil
     view.modal.keystrokes = {}
     view.modal.keyhelper = ""
     view.modal.active_help = nil
@@ -508,13 +520,37 @@ function modal.eval_current_strokes()
     local strokes = view.modal.keystrokes
     view.modal.keyhelper = table.concat(strokes, " ")
     local prefix, first = read_count(strokes, 1, view.modal.keymap["0"] ~= nil)
+    if first > 1 and strokes[first] == "delete" and first == #strokes then
+      table.remove(strokes)
+      table.remove(strokes)
+      view.modal.keyhelper = table.concat(strokes, " ")
+      return true
+    end
     local count = tonumber(prefix) or 1
     local seq = table.concat(strokes, " ", first)
     local operators = operators_by_keymap[view.modal.keymap]
-    local operator = strokes[first]
-    if operators and operators[operator] then
-      local inner, motion = read_count(strokes, first + 1, true)
-      if inner ~= "" then
+    local force
+    if operators then
+      local modifiers = modal.operator_modifiers[view.modal.keymap]
+      if modifiers and not view.modal.keymap[seq] then
+        for i = first + 1, #strokes do
+          if modifiers[strokes[i]]
+            and operators[table.concat(strokes, " ", first, i - 1)] then
+            strokes = { table.unpack(strokes) }
+            force = table.remove(strokes, i)
+            seq = table.concat(strokes, " ", first)
+            break
+          end
+        end
+      end
+      -- An operator can itself be a sequence, as in Vim's gU2w.
+      local index = first
+      while strokes[index] and not strokes[index]:match("^%d$") do
+        index = index + 1
+      end
+      local operator = table.concat(strokes, " ", first, index - 1)
+      local inner, motion = read_count(strokes, index, true)
+      if inner ~= "" and operators[operator] then
         count = count * tonumber(inner)
         prefix = tostring(count)
         seq = operator
@@ -524,24 +560,49 @@ function modal.eval_current_strokes()
       end
     end
     local cmd, binding = find_binding(seq)
+    -- A literal continuation takes priority over a shorter wildcard.
+    if binding and binding:find("$", 1, true) then
+      local start = seq .. " "
+      for key in pairs(view.modal.keymap) do
+        if key:sub(1, #start) == start then
+          cmd, binding = nil, nil
+          break
+        end
+      end
+    end
     if #strokes > 1 and strokes[#strokes] == "escape"
       and not (binding and binding:match("escape$")) then
       clear_strokes(view)
       return true
     elseif cmd ~= nil then
       view.modal.keystrokes = {}
+      local modifier = view.modal.pending_modifier
+      view.modal.pending_modifier = nil
+      if modifier and modifier.n_repeat ~= "" then
+        count = count * modifier.num
+        prefix = tostring(count)
+      end
       view.modal.current_command = {
+        force = force, modifier = modifier and modifier.input,
         num = count,
         n_repeat = prefix,
         cmd = cmd,
         seq = seq,
         input = view.modal.last_input,
       }
+      local state = view.modal
+      local resume = state.after_command
+      state.after_command = nil
       modal.eval_cmd(cmd, count)
+      if resume and state == view.modal and config.plugins.modal.enabled then
+        if state.pending_modifier then state.after_command = resume
+        else resume(state.current_command) end
+      end
       if config.plugins.modal.enabled and cmd ~= "modal:redo" then
         view.modal.last_command = view.modal.current_command
       end
     elseif not modal.is_partial_command(seq) then
+      view.modal.pending_modifier = nil
       view.modal.keystrokes = {}
       view.modal.keyhelper = ""
     else
@@ -551,6 +612,40 @@ function modal.eval_current_strokes()
   end
 end
 
+---Play a recorded event against the current mode, independent of physical
+---modifiers that may still be held while the replay binding runs.
+---@param stroke string Compiled key name.
+---@param text? string Printable input, if any.
+---@return boolean handled
+function modal.feed(stroke, text)
+  local view = dv()
+  local state = view and view.modal
+  if not view or not state or not config.plugins.modal.enabled then
+    return false
+  end
+  ---@cast view modal.docview
+  if state.callback == modal.on_key_passthrough then
+    if state.before_insert_key then state.before_insert_key(stroke) end
+    if text and #state.keystrokes == 0 then
+      view:on_text_input(text)
+      return true
+    end
+  end
+  state.keystrokes[#state.keystrokes + 1] = stroke
+  state.last_input = text
+  if modal.eval_current_strokes() or #state.keystrokes > 0 then return true end
+  if state.callback == modal.on_key_passthrough then
+    local actions = keymap.map[stroke]
+    if type(actions) == "string" then return command.perform(actions) end
+    for _, action in ipairs(actions or {}) do
+      if type(action) == "string" and command.perform(action) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local doc_on_text_input = DocView.on_text_input
 ---Supply committed text to a pending modal stroke or forward it to the
 ---document.
@@ -558,9 +653,17 @@ local doc_on_text_input = DocView.on_text_input
 ---@return boolean? handled
 function DocView:on_text_input(text)
   local callback = self.modal and self.modal.callback
+  if config.plugins.modal.enabled and self == dv() and self.modal
+    and self.modal.capture_input then
+    local keys = self.modal.keystrokes
+    if self.modal.capture_input(keys[#keys], text) then
+      clear_strokes(self)
+      return true
+    end
+  end
   if config.plugins.modal.enabled and self == dv() and callback
-    and callback ~= modal.on_key_passthrough
-    and (callback == modal.on_key_command_only or modal.ignore_text) then
+    and (#self.modal.keystrokes > 0 or callback == modal.on_key_command_only
+      or callback ~= modal.on_key_passthrough and modal.ignore_text) then
     self.modal.last_input = text
     modal.eval_current_strokes()
     return true
@@ -594,9 +697,16 @@ function modal.on_key_passthrough(k, mod, ...)
   if dv().modal.before_insert_key then dv().modal.before_insert_key(k) end
   if not mod then
     local stroke = modalkm.key_to_stroke(k)
-    if stroke and #stroke > 1 then
-      dv().modal.keystrokes[#dv().modal.keystrokes + 1] = stroke
-      if modal.eval_current_strokes() then
+    local state = dv().modal
+    ---@cast state modal.state
+    if #state.keystrokes > 0 then
+      -- After a modified prefix, collect printable arguments as text even
+      -- in a passthrough mode. Escape cancels just the pending prefix.
+      return modal.on_key_command_only(k, mod, ...)
+    elseif stroke and #stroke > 1 then
+      state.keystrokes[1] = stroke
+      state.last_input = nil
+      if modal.eval_current_strokes() or #state.keystrokes > 0 then
         return true
       end
     end
@@ -613,7 +723,8 @@ function core.set_active_view(view, ...)
   local previous = core.active_view
   local result = set_active_view(view, ...)
   local state = previous and previous.modal
-  if previous ~= core.active_view and state and #state.keystrokes > 0 then
+  if previous ~= core.active_view and state
+    and (#state.keystrokes > 0 or state.pending_modifier) then
     clear_strokes(previous)
   end
   return result
@@ -635,6 +746,8 @@ local function apply_enabled(enabled)
     for _, view in ipairs(core.root_view.root_node:get_children()) do
       clear_strokes(view)
       if view.modal then
+        view.modal.capture_input = nil
+        view.modal.after_command = nil
         if view.modal.suspend_selection then
           view.modal.suspend_selection(view)
         end
@@ -813,6 +926,7 @@ local function set_view_mode(view, mode_id)
     modal.selection.ensure_characters(view.doc)
   end
   if view.modal.mode ~= mode_id then view.modal.insert_text = nil end
+  view.modal.pending_modifier = nil
   view.modal.mode = mode_id
   view.modal.callback = get_callback(mode_id)
   view.modal.helpers = get_helpers(mode_id)
@@ -855,6 +969,10 @@ function keymap.on_key_pressed(k, ...)
     end
     if view.modal.select_cursor then
       modal.selection.ensure_characters(view.doc)
+    end
+    if view.modal.capture_input and not mod
+      and (modalkm.non_text_keys[k] or modalkm.active_modifiers()) then
+      view.modal.capture_input(modalkm.key_to_stroke(k))
     end
     return view.modal.callback(k, mod, ...)
   else
@@ -904,7 +1022,7 @@ function DocView:draw_caret(x, y, line, col)
     line, col = shape.line, shape.col
     x, y = self:get_line_screen_position(line, col)
   elseif config.plugins.modal.enabled and self.modal
-    and (self.modal.select_cursor or self.modal.insert_text) then
+    and (self.modal.select_cursor or self.modal.append_cursor ~= nil) then
     local total = #self.doc.selections / 4
     local idx = math.min(self.modal.draw_cursor_index or 1, total)
     for _ = 1, total do
@@ -1075,6 +1193,40 @@ local function current_profile()
   return profile
 end
 
+---Compile a mode, keeping user overrides when Vi yields Insert keys to the
+---editor. The original bindings stay available for live Settings changes.
+---@param source modal.keymap
+---@param target modal.keymap
+local function compile_keys(source, target)
+  local native = config.plugins.modal.native_insert_shortcuts
+  local defaults = modal.vi_insert_defaults
+  for key, action in pairs(source) do
+    if not native or not defaults or source ~= defaults.source
+      or defaults.shortcuts[key] ~= action then
+      target[modal.kb_model.convert(key)] = action
+    end
+  end
+end
+
+---Refresh the shared Insert map in place without restarting an edit.
+---@param enabled boolean
+local function apply_native_insert(enabled)
+  local cfg = config.plugins.modal
+  cfg.native_insert_shortcuts = enabled
+  if modal.active_preset ~= "vi" then return end
+  local target = modal.bindings.INS
+  for key in pairs(target) do target[key] = nil end
+  compile_keys(cfg.keymaps.INS, target)
+  for _, view in ipairs(core.root_view.root_node:get_children()) do
+    if view.modal and view.modal.mode == "INS" then
+      clear_strokes(view)
+      view.modal.completing = nil
+      view.modal.next_indent = nil
+    end
+  end
+  core.redraw = true
+end
+
 ---Compile configured bindings and helper prefixes with the selected notation.
 ---Bundled presets also pass their operator prefixes and ID to support live
 ---switching.
@@ -1089,13 +1241,19 @@ function modal.load_bindings(kb_model, operator_prefixes, preset)
   for mode, m_keymap in pairs(config.plugins.modal.keymaps) do
     modal.bindings[mode] = {}
     if operator_prefixes then
-      operators_by_keymap[m_keymap] = operator_prefixes[mode]
+      local prefixes = operator_prefixes[mode]
+      if prefixes then
+        local compiled = {}
+        for key, name in pairs(prefixes) do
+          compiled[modal.kb_model.convert(key)] = name
+        end
+        operators_by_keymap[m_keymap] = compiled
+      end
     end
     operators_by_keymap[modal.bindings[mode]] = operators_by_keymap[m_keymap]
-    for ks, fn in pairs(m_keymap) do
-      local conv = modal.kb_model.convert(ks)
-      modal.bindings[mode][conv] = fn
-    end
+    modal.operator_modifiers[modal.bindings[mode]] =
+      modal.operator_modifiers[m_keymap]
+    compile_keys(m_keymap, modal.bindings[mode])
   end
   modal.helper_bindings = {}
   for mode, m_helpers in pairs(config.plugins.modal.helpers) do
@@ -1204,6 +1362,13 @@ config.plugins.modal.config_spec = {
       config.plugins.modal.preset = preset_id(value)
       if profiles.custom then apply_preset(value) end
     end,
+  },
+  {
+    label = "Native Insert Shortcuts", path = "native_insert_shortcuts",
+    type = "toggle", default = true,
+    description = "Keep Pragtical shortcuts in Vi Insert mode. "
+      .. "Escape returns to Normal. Turn off for Vim Insert shortcuts.",
+    on_apply = apply_native_insert,
   },
   {
     label = "Show Keymap Overlay", path = "show_helpers",

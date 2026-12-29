@@ -48,6 +48,16 @@ function visual.switch(mode)
       for idx, l, c in doc:get_selections() do doc:set_selections(idx, l, c) end
       modal.set_mode("NOR")
     elseif mode == "VIS" then
+      if current == "NOR" and count > 1 then
+        for idx, l, c in doc:get_selections() do
+          local anchor = c
+          for _ = 2, count do
+            if c == #doc.lines[l] then break end
+            l, c = next_char(doc, l, c)
+          end
+          doc:set_selections(idx, l, c, l, anchor)
+        end
+      end
       endpoints(doc, true)
       modal.set_mode(mode)
     else
@@ -95,12 +105,13 @@ end
 ---Yank, delete or change all characterwise selections and capture edit
 ---dimensions for dot repeat.
 ---@param op modal.operator
-local function apply(op)
+---@param levels? integer
+local function apply(op, levels)
   local view = core.active_view
   local doc, ranges, sizes = view.doc, {}, {}
   for idx, l, c, a, b in doc:get_selections(true) do
     if l == a and c == b then a, b = next_char(doc, l, c) end
-    ranges[idx] = { l, c, a, b }
+    ranges[idx] = { l, c, a, b, levels = levels }
     sizes[idx] = { rows = a - l, chars = width(doc, a, a == l and c or 1, b) }
   end
   ---Apply the captured ranges and leave Visual mode.
@@ -131,11 +142,20 @@ local function apply(op)
         a, b = next_char(d, l, c)
         c = start
       end
-      repeated[idx] = { l, c, a, b }
+      repeated[idx] = { l, c, a, b, levels = levels }
     end
     operators.apply_ranges(target, op, repeated)
   end
   changes.perform(edit, 1, nil, modal.with_count(replay))
+end
+
+---Apply a case or shift operator to the inclusive selection.
+---@param op modal.operator
+---@return modal.counted_action
+function visual.operator(op)
+  local function edit(count) apply(op, count) end
+  modal.fns[edit] = "Apply " .. op .. " to selection"
+  return modal.with_count(edit)
 end
 
 ---Replace each selected grapheme and return to the start of the changed text.
@@ -209,5 +229,106 @@ visual.change = modal.with_count(function() apply("c") end)
 ---Copy the inclusive selections to the register and return to Normal mode.
 function visual.yank() apply("y") end
 modal.fns[visual.change] = "Change selection"
+
+---The last Visual region uses inclusive coordinates even for line mode.
+---@class modal.vi_region : modal.corners
+---@field mode string
+
+---@class (partial) modal.state
+---@field last_visual? modal.vi_region
+
+---Read logical corners before an operation changes the document.
+---@param view modal.docview
+---@return modal.vi_region
+local function region(view)
+  local s = modal.selection.current(view)
+  local doc = view.doc
+  local l, c, a, b = modal.selection.characters(doc, doc.last_selection)
+  if s then l, c, a, b = s.line, s.col, s.anchor_line, s.anchor_col end
+  return {
+    mode = view.modal.mode, line = l, col = c, anchor_line = a, anchor_col = b,
+    to_eol = s and s.to_eol,
+  }
+end
+
+---Restore the previous selection or exchange it with the current one.
+function visual.restore()
+  local view = core.active_view
+  local state, doc = view.modal, view.doc
+  local saved = state.last_visual
+  if not saved then return end
+  if state.mode ~= "NOR" then state.last_visual = region(view) end
+  modal.selection.release(view)
+  local l, c = doc:sanitize_position(saved.line, saved.col)
+  local a, b = doc:sanitize_position(saved.anchor_line, saved.anchor_col)
+  doc:set_selection(l, c)
+  modal.set_mode(saved.mode)
+  if saved.mode == "VIS" then
+    modal.selection.set_characters(doc, 1, l, c, a, b)
+  else
+    modal.selection.set(view, saved.mode == shapes.line and "line" or "block",
+      { line = l, col = c, anchor_line = a, anchor_col = b,
+        to_eol = saved.to_eol })
+  end
+end
+
+---Track regions only when a binding exits Visual mode. Motions and shape
+---switches leave the selection available for exchange with gv.
+---@param action modal.action
+---@return modal.counted_action
+local function track(action)
+  local function execute(count)
+    local view = core.active_view
+    local state = view.modal
+    local saved = region(view)
+    modal.eval_cmd(action, count)
+    if state.mode == "NOR" or state.mode == "INS" then
+      state.last_visual = saved
+    end
+  end
+  modal.fns[execute] = modal.describe_action(action)
+  return modal.with_count(execute)
+end
+
+---Start insertion at column one or just past the last selected character.
+---@param append boolean
+---@return modal.counted_action
+local function insert_at_edge(append)
+  local function edit()
+    local view = core.active_view
+    local doc = view.doc
+    modal.selection.release(view)
+    for idx, l, _, last, stop in doc:get_selections(true) do
+      if append then
+        if view.modal.mode == shapes.line and stop < #doc.lines[last] then
+          last, stop = next_char(doc, last, stop)
+        end
+        doc:set_selections(idx, last, stop)
+      else
+        doc:set_selections(idx, l, 1)
+      end
+    end
+    modal.set_mode("INS")
+  end
+  modal.fns[edit] = append and "Append to selection" or "Insert at line start"
+  return changes.track(edit, "insert")
+end
+
+---Install the last-selection commands after building all motion maps.
+---@param maps table<string,modal.keymap>
+function visual.bind(maps)
+  for _, mode in ipairs({ "VIS", shapes.line }) do
+    maps[mode]["S+i"], maps[mode]["S+a"] = insert_at_edge(false),
+      insert_at_edge(true)
+  end
+  modal.fns[visual.restore] = "Restore previous Visual selection"
+  maps.NOR["g v"] = visual.restore
+  for _, mode in ipairs({ "VIS", shapes.line, shapes.block }) do
+    for key, action in pairs(maps[mode]) do
+      if type(action) ~= "string" then maps[mode][key] = track(action) end
+    end
+    maps[mode]["g v"] = visual.restore
+  end
+end
 
 return visual

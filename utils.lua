@@ -1,4 +1,5 @@
 local core = require "core"
+local style = require "core.style"
 local common = require "core.common"
 local search = require "core.doc.search"
 local translate = require "core.doc.translate"
@@ -45,6 +46,37 @@ local function position_at_row(view, row)
   if view.position_from_offset then return view:position_from_offset(row) end
   -- Older DocViews report document lines directly.
   return row, 1
+end
+
+---Measure the destination viewport in visual rows, including wraps and folds.
+---@param view core.docview
+---@return integer top
+---@return integer rows
+---@return integer total
+function modal_utils.viewport(view)
+  local height = view:get_line_height()
+  local _, _, _, bar = view.h_scrollbar:get_track_rect()
+  local rows = math.max(1, math.floor((view.size.y - bar) / height))
+  local total = view:visual_line_count()
+  -- Use the destination so rapid keypresses accumulate during animation.
+  local offset = view.scroll.to.y - style.padding.y
+  local top = math.max(1, math.floor(offset / height) + 1)
+  -- At the scroll limit the final row still has its top padding.
+  if view.scroll.to.y >= (total - 1) * height then top = total end
+  return top, rows, total
+end
+
+---Set the top visual row without reapplying the editor's cursor margin.
+---@param view core.docview
+---@param top integer
+function modal_utils.scroll_to_row(view, top)
+  view.scroll.to.y = top <= 1 and 0
+    or (top - 1) * view:get_line_height() + style.padding.y
+  view:clamp_scroll_position()
+  view.last_line1, view.last_col1, view.last_line2, view.last_col2 =
+    view.doc:get_selection()
+  core.blink_reset()
+  core.redraw = true
 end
 
 ---Find a visible document line relative to a viewport edge.

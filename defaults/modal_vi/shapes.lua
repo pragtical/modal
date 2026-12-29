@@ -3,6 +3,7 @@ local modal = require "plugins.modal"
 local block = require "plugins.modal.block"
 local selection = modal.selection
 local changes = require "plugins.modal.defaults.modal_vi.changes"
+local transform = require "plugins.modal.defaults.modal_vi.transform"
 local operators = require "plugins.modal.defaults.modal_vi.operators"
 local register = require "plugins.modal.defaults.modal_vi.register"
 local translate = require "core.doc.translate"
@@ -61,9 +62,10 @@ function shapes.motion(action, key)
     local doc, s = view.doc, corners(view)
     if vertical[key] then
       local cell, after = block.cells(doc, s.line, s.col)
-      s.goal = s.goal or math.max(cell, after - 1)
+      local goal = s.goal or math.max(cell, after - 1)
+      s.goal = goal
       s.line = math.max(1, math.min(#doc.lines, s.line + vertical[key] * count))
-      s.col = block.at(doc, s.line, s.to_eol and math.huge or s.goal)
+      s.col = block.at(doc, s.line, s.to_eol and math.huge or goal)
     else
       if horizontal[key] then
         local step = horizontal[key] == 1 and translate.next_char
@@ -115,10 +117,13 @@ end
 ---@param rows modal.block_row[]
 ---@param width integer
 ---@param to_eol boolean Rows were selected through end of line.
-local function write_block(rows, width, to_eol)
+---@param op string
+local function write_block(rows, width, to_eol, op)
   local parts, whole = { block_width = width, widths = {} }, {}
   for i, row in ipairs(rows) do
-    if row.short then
+    if row.short and core.active_view.modal.current_command.seq == "z y" then
+      parts[i], parts.widths[i] = "", 0
+    elseif row.short then
       local padding = width + (to_eol and 1 or 0)
       parts[i], parts.widths[i] = (" "):rep(padding), padding
     else
@@ -126,7 +131,8 @@ local function write_block(rows, width, to_eol)
     end
     whole[i] = false
   end
-  register.write(table.concat(parts, "\n"), parts, whole)
+  register.write(table.concat(parts, "\n"), parts, whole,
+    op ~= "p" and op or nil)
 end
 
 ---Apply an operator, paste, or replacement to a contiguous range of whole
@@ -137,13 +143,14 @@ end
 ---@param bottom integer
 ---@param paste modal.paste?
 ---@param replacement string?
-local function line_edit(view, op, top, bottom, paste, replacement)
+---@param levels integer
+local function line_edit(view, op, top, bottom, paste, replacement, levels)
   local doc = view.doc
   local last = #doc.lines[bottom]
   if op == ">" or op == "<" then
-    doc:indent_text(op == "<", top, 1, bottom, last)
+    transform.shift(doc, op, top, bottom, levels)
     doc:set_selection(top, doc.lines[top]:find("%S") or 1)
-  elseif op == "r" then
+  elseif op == "r" and replacement then
     for line = top, bottom do
       local count = 0
       for _ in common.utf8_graphemes(doc.lines[line]:sub(1, -2)) do
@@ -152,7 +159,7 @@ local function line_edit(view, op, top, bottom, paste, replacement)
       doc:remove(line, 1, line, #doc.lines[line])
       doc:insert(line, 1, replacement:rep(count))
     end
-  elseif op == "p" or op == "P" then
+  elseif paste then
     if op == "p" then
       local old = doc:get_text(top, 1, bottom, last)
       register.write(old .. "\n", { old }, { true })
@@ -288,13 +295,26 @@ end
 ---@param right number
 ---@param paste modal.paste?
 ---@param replacement string?
+---@param levels integer
 local function block_edit(
-  view, op, top, bottom, left, right, paste, replacement)
+  view, op, top, bottom, left, right, paste, replacement, levels)
   local doc = view.doc
   if op == "I" or op == "A" then
     return begin_block_insert(view, top, bottom, left, right, op == "A")
   elseif op == ">" or op == "<" then
-    for line = top, bottom do shift_block(doc, line, left, op == "<") end
+    for line = top, bottom do
+      for _ = 1, levels do shift_block(doc, line, left, op == "<") end
+    end
+    return
+  elseif op == "gq" or op == "=" then
+    transform.apply(doc, op, { { top, 1, bottom, #doc.lines[bottom] } })
+    return
+  elseif op:sub(1, 1) == "g" then
+    for line = top, bottom do
+      local row = block.row(doc, line, left, right)
+      transform.case(doc, op, { line, row.first, line, row.finish })
+    end
+    doc:set_selection(top, (block.at(doc, top, left)))
     return
   end
   local rows, max_width = {}, 0
@@ -305,13 +325,14 @@ local function block_edit(
   end
   if op ~= "r" and op ~= "P" then
     write_block(rows, right == math.huge and max_width
-      or right - left, right == math.huge)
+      or right - left, right == math.huge, op)
   end
   if op ~= "y" then
     for i, row in ipairs(rows) do
       if row.first ~= row.finish then
         local line = top + i - 1
-        local fill = op == "r" and replacement:rep(row.width) or ""
+        local fill = op == "r" and replacement and replacement:rep(row.width)
+          or ""
         doc:remove(line, row.first, line, row.finish)
         doc:insert(line, row.first,
           (" "):rep(row.leading) .. fill .. (" "):rep(row.trailing))
@@ -334,7 +355,9 @@ end
 ---Perform a Visual line or block operation and capture its dimensions for dot
 ---repeat.
 ---@param op string Vi operator or editing key.
-function shapes.operate(op)
+---@param levels? integer Shift width multiplier.
+function shapes.operate(op, levels)
+  levels = levels or 1
   local view = core.active_view
   local mode = view.modal.mode
   local top, bottom, left, right = selection.bounds(view.doc, corners(view))
@@ -362,9 +385,10 @@ function shapes.operate(op)
       or block.at(target.doc, line, cell))
     if op ~= "y" then target.doc.undo_stack.force_group = true end
     if mode == shapes.line then
-      line_edit(target, op, line, last, paste, replacement)
+      line_edit(target, op, line, last, paste, replacement, levels)
     else
-      block_edit(target, op, line, last, cell, cell + width, paste, replacement)
+      block_edit(target, op, line, last, cell, cell + width, paste,
+        replacement, levels)
     end
   end
   selection.release(view)

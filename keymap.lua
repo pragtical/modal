@@ -48,6 +48,9 @@ end
 ---@param key string
 ---@return string
 function keymap.key_to_stroke(key)
+  -- SDL names keypad symbols with a space and a literal plus or minus.
+  if key == "keypad +" then key = "kpplus"
+  elseif key == "keypad -" then key = "kpminus" end
   local keys = { key }
   for _, mk in ipairs(keymap.modkeys) do
     if keymap.modkeys[mk] then
@@ -97,6 +100,8 @@ keymap.non_text_keys = {
   ["delete"] = true,
   ["backspace"] = true,
   ["insert"] = true,
+  ["undo"] = true,
+  ["help"] = true,
 }
 
 return keymap

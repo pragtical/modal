@@ -29,7 +29,7 @@ local emoji_variant, joiner = "\239\184\143", "\226\128\141"
 ---@param cell integer
 ---@param tabstop integer Tab stop in cells.
 ---@return integer width
-local function cell_width(char, cell, tabstop)
+function block.cell_width(char, cell, tabstop)
   if char == "\t" then return tabstop - cell % tabstop end
   local base = char:ucodepoint(1, 1)
   if char:find(emoji_variant, 1, true) or char:find(joiner, 1, true)
@@ -53,7 +53,7 @@ local function locate(doc, line, target, by_byte)
   local byte, cell = 1, 0
   for char in common.utf8_graphemes(text) do
     if byte >= #text then break end
-    local width = cell_width(char, cell, tabstop)
+    local width = block.cell_width(char, cell, tabstop)
     local after = byte + #char
     if target < (by_byte and after or cell + width) then
       return byte, cell, cell + width, after

@@ -1,4 +1,10 @@
 local core = require "core"
+local common = require "core.common"
+
+---@class (partial) core.doc
+---@field vi_global? boolean[] Original matching lines during an Ex global.
+
+local navigation = require "plugins.modal.defaults.modal_vi.navigation"
 local config = require "core.config"
 local Doc = require "core.doc"
 local translate = require "core.doc.translate"
@@ -14,6 +20,8 @@ local modal = require "plugins.modal"
 ---@field action modal.action
 ---@field count integer
 ---@field input? string Wildcard input captured when the edit was made.
+---@field force? string
+---@field modifier? string Argument supplied before the edit.
 ---@field prefix? string Original numeric prefix, empty for an implicit count.
 
 ---An edit that entered Insert mode. Byte positions track its primary span.
@@ -31,9 +39,38 @@ local modal = require "plugins.modal"
 ---@field text? string Committed insertion text captured on leaving Insert.
 ---@field back? integer Cursor distance in graphemes from its end.
 
+---@class (partial) modal.state
+---@field line_undo? {line: integer, col: integer, text: string}
+
 ---Record and replay Vi edits, including text entered through native input.
 ---@class plugins.modal.vi.changes
-local changes = {}
+local changes = { last_insert = "" }
+
+---Remember the most recently edited line for U and the start of each edit.
+---@param doc core.doc
+---@param line integer
+---@param col integer
+local function note_edit(doc, line, col)
+  local state = core.active_view.modal
+  if not state.line_undo or state.line_undo.line ~= line then
+    state.line_undo = { line = line, col = col, text = doc.lines[line] }
+  end
+  navigation.changed(doc, line, col)
+end
+
+---Restore the last changed line without consuming the native undo stack.
+function changes.restore_line()
+  local view = core.active_view
+  local undo = view.modal.line_undo
+  if not undo or not view.doc.lines[undo.line] then return end
+  local doc, line = view.doc, undo.line
+  local text = doc.lines[line]
+  doc.undo_stack.force_group = true
+  doc:remove(line, 1, line, #text)
+  doc:insert(line, 1, undo.text:sub(1, -2))
+  doc:set_selection(line, math.min(undo.col, math.max(1, #undo.text - 1)))
+  undo.text = text
+end
 ---@type modal.change|modal.insertion|nil
 local last_change
 local next_char, prev_char = translate.next_char, translate.previous_char
@@ -147,6 +184,13 @@ local function recording(doc, stack, line, col, end_line, end_col)
   local view = core.active_view
   if view and view.doc == doc and view.modal
     and config.plugins.modal.enabled then
+    -- A counted macro is one edit, even if its individual operators would
+    -- normally request separate undo groups.
+    if line and stack == doc.undo_stack and not doc.replaying
+      and modal.active_preset == "vi" then note_edit(doc, line, col) end
+    local start = view.modal.playback_start
+    if start and stack == doc.undo_stack and stack.idx > start
+      and not doc.replaying then stack.force_group = nil end
     local s = view.modal.pending_change
     if s and (doc.replaying or doc.undo_stack ~= s.stack
       or s.stack.idx ~= s.undo_index) then
@@ -194,15 +238,25 @@ local raw_insert = Doc.raw_insert
 ---@param ... any Forwarded host edit arguments.
 function Doc:raw_insert(line, col, text, stack, ...)
   local s = recording(self, stack, line, col, line, col)
-  if s and text ~= "" then
+  if text ~= "" and (s or self.vi_global or navigation.tracked(self))
+    and (stack == self.undo_stack or stack == self.redo_stack) then
     local rows, finish = 0, col + #text
     for newline in text:gmatch("()\n") do
       rows, finish = rows + 1, #text - newline + 1
     end
-    if before(line, col, s.l1, s.c1) then
+    if self.vi_global and rows > 0 then
+      local inserted = {}
+      for i = 1, rows do inserted[i] = false end
+      common.splice(self.vi_global, col == 1 and line or line + 1, 0, inserted)
+    end
+    navigation.adjust(self, function(l, c)
+      if before(l, c, line, col) then return l, c end
+      return shifted(l, c, line, col, line + rows, finish)
+    end)
+    if s and before(line, col, s.l1, s.c1) then
       s.l1, s.c1 = shifted(s.l1, s.c1, line, col, line + rows, finish)
     end
-    if not before(s.l2, s.c2, line, col) then
+    if s and not before(s.l2, s.c2, line, col) then
       s.l2, s.c2 = shifted(s.l2, s.c2, line, col, line + rows, finish)
     end
   end
@@ -238,6 +292,15 @@ local raw_remove = Doc.raw_remove
 ---@param ... any Forwarded host edit arguments.
 function Doc:raw_remove(l1, c1, l2, c2, stack, ...)
   local s = recording(self, stack, l1, c1, l2, c2)
+  if stack == self.undo_stack or stack == self.redo_stack then
+    if self.vi_global and l2 > l1 then
+      -- Deleting complete lines preserves the following line's mark.
+      -- Joining two lines consumes the second mark instead.
+      local start = c1 == 1 and c2 == 1 and l1 or l1 + 1
+      common.splice(self.vi_global, start, l2 - l1)
+    end
+    navigation.adjust(self, after_remove, l1, c1, l2, c2)
+  end
   if s then
     if not before(l2, c2, s.l1, s.c1) and not before(s.l2, s.c2, l1, c1) then
       s.left = s.left + distance(self, l1, c1, s.l1, s.c1)
@@ -249,6 +312,18 @@ function Doc:raw_remove(l1, c1, l2, c2, stack, ...)
   local result = raw_remove(self, l1, c1, l2, c2, stack, ...)
   if s then s.undo_index = stack.idx end
   return result
+end
+
+---Remember a completed action for dot repeat.
+---@param action modal.action
+---@param count integer
+---@param cmd? modal.command
+function changes.remember(action, count, cmd)
+  last_change = {
+    force = cmd and cmd.force,
+    action = action, count = count, input = cmd and cmd.input,
+    prefix = cmd and cmd.n_repeat or "", modifier = cmd and cmd.modifier,
+  }
 end
 
 ---Run an edit and remember its replay action or begin tracking the following
@@ -267,10 +342,10 @@ function changes.perform(action, count, kind, replay)
   if view.modal.mode == "INS" then
     view.modal.pending_change = insertion(view.doc, action, count, kind,
       changed, cmd.input, cmd.n_repeat)
+    view.modal.pending_change.modifier = cmd.modifier
+    view.modal.pending_change.force = cmd.force
   elseif changed then
-    last_change = {
-      action = action, count = count, input = cmd.input, prefix = cmd.n_repeat
-    }
+    changes.remember(action, count, cmd)
   end
 end
 
@@ -326,10 +401,12 @@ function changes.finish()
   local view = core.active_view
   local doc = view.doc
   local s = recording(doc, doc.undo_stack)
-  view.modal.pending_change = nil
+  view.modal.pending_change, view.modal.next_indent = nil, nil
+  view.modal.completing = nil
   if s then
     s.stack, s.undo_index = nil, nil
     s.text = doc:get_text(s.l1, s.c1, s.l2, s.c2)
+    if s.text ~= "" then changes.last_insert = s.text end
     local line, col = doc:get_selection()
     s.back = before(line, col, s.l1, s.c1) and 0
       or distance(doc, line, col, s.l2, s.c2)
@@ -343,6 +420,10 @@ function changes.finish()
       last_change = s
     end
   end
+  if s and s.text ~= "" then
+    navigation.range(doc, s.l1, s.c1, s.l2, s.c2)
+  end
+  navigation.inserted(doc)
   leave_insert(view)
 end
 
@@ -356,6 +437,7 @@ local function repeat_change(count)
   count = explicit and count or s.count
   local old_input = view.modal.last_input
   view.modal.current_command = { cmd = s.action, num = count, input = s.input,
+    force = s.force, modifier = s.modifier,
     n_repeat = explicit and tostring(count) or s.prefix }
   view.modal.last_input = s.input
   view.doc.undo_stack.force_group = true
@@ -374,6 +456,36 @@ local function repeat_change(count)
   view.modal.current_command, view.modal.last_input = cmd, old_input
   if not ok then error(err, 0) end
   if explicit then s.count, s.prefix = count, tostring(count) end
+end
+
+---Clamp insertion points restored by native undo onto the last character.
+function changes.undo()
+  local doc = core.active_view.doc
+  doc:undo()
+  for idx, line, col, a, b in doc:get_selections() do
+    if col > 1 and col == #doc.lines[line] and line == a and col == b then
+      doc:set_selections(idx, prev_char(doc, line, col))
+    end
+  end
+end
+modal.fns[changes.undo] = "Undo"
+
+---Redo a native undo group and return to its original edit position.
+function changes.redo()
+  local doc = core.active_view.doc
+  local revision = doc:get_change_id()
+  doc:redo()
+  if revision == doc:get_change_id() then return end
+  local stack = doc.undo_stack
+  local group = stack[stack.last]
+  if group and #group == 4 and group[1] == group[3]
+    and group[2] == group[4] then
+    local line, col = doc:sanitize_position(group[1], group[2])
+    if col == #doc.lines[line] and col > 1 then
+      line, col = prev_char(doc, line, col)
+    end
+    doc:set_selection(line, col)
+  end
 end
 
 ---Repeat the last recorded change with its original or an explicit count.

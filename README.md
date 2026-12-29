@@ -65,6 +65,17 @@ to restore your Lua configuration, or ordinary typing if you defined no modes.
 | [Vi](defaults/modal_vi/) | NORMAL | `i` | Escape |
 | [Example](defaults/modal_example/) | MOVE | `e` | Escape |
 
+In Vi, INSERT keeps Pragtical's shortcuts by default. Turn off
+**Settings → Plugins → Modal → Native Insert Shortcuts** for Vim's Insert
+bindings. The change applies immediately, including in open documents.
+
+In NORMAL, press `/` for Pragtical Find or `g/` for Vim search. Use `n`
+and `N` to repeat the search. `Space /` still searches the project.
+
+In Vi, press `:` for Pragtical's command palette. Press `Space` followed by
+`:` for [Ex commands](defaults/modal_vi/README.md#command-line). Use Tab
+and Shift+Tab to cycle through completions.
+
 Turn off **Settings → Plugins → Modal → Enable Modal Editing** to use ordinary
 Pragtical editing. You can also click the current mode in the status bar and
 press Enter on `modal:toggle` to switch editing for the current session.
@@ -392,6 +403,7 @@ The configuration of the modal experience can be done via the follow parameters:
 | Field                                   |           Default           | Comment                                                   |
 | :-------------------------------------- | :-------------------------: | :-------------------------------------------------------- |
 | `config.plugins.modal.enabled`          |           `true`             | enable modal editing across documents                     |
+| `config.plugins.modal.native_insert_shortcuts` | `true` | Pragtical in INSERT |
 | `config.plugins.modal.preset`           |           `"vi"`             | selected preset (`vi`, `hx`, `example`, or `custom`)           |
 | `config.plugins.modal.base_mode`        |            `nil`            | default mode when opening a new document/session          |
 | `config.plugins.modal.modes`            |            `{}`             | enumerate all the possible modes available                |

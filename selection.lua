@@ -80,7 +80,9 @@ end
 ---@param remember? boolean Restore unchanged ranges on re-enabling editing.
 function selection.collapse_cursor(view, remember)
   local state, doc = view.modal, view.doc
-  if not state or not (state.select_cursor or state.insert_text) then return end
+  if not state or not state.select_cursor and state.append_cursor == nil then
+    return
+  end
   if state.saved_cursors then return end
   local saved
   if remember then
@@ -113,7 +115,7 @@ function selection.restore_cursors(view)
     end
     if same then doc.selections = saved.ranges return end
   end
-  if state.insert_text then state.append_cursor = false end
+  if state.append_cursor ~= nil then state.append_cursor = false end
   selection.ensure_characters(doc)
 end
 
